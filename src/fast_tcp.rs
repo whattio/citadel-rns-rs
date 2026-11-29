@@ -245,9 +245,18 @@ impl FastTcpClient {
                                     };
                                     let mut hdlc_out = OutputBuffer::new(&mut hdlc_buf);
                                     if Hdlc::encode(frame_payload, &mut hdlc_out).is_ok() {
-                                        if write_stream.write_all(hdlc_out.as_slice()).await.is_err() {
-                                            stop.cancel();
-                                            break;
+                                        let write_res = tokio::time::timeout(
+                                            std::time::Duration::from_secs(5),
+                                            write_stream.write_all(hdlc_out.as_slice()),
+                                        )
+                                        .await;
+                                        match write_res {
+                                            Ok(Ok(())) => {}
+                                            _ => {
+                                                warn!("fast_tcp: write timeout or error — dropping stalled peer");
+                                                stop.cancel();
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -352,11 +361,15 @@ impl FastTcpServer {
                         if let Ok((stream, peer)) = res {
                             let _ = stream.set_nodelay(true);
                             info!(peer = %peer, addr = %addr, "fast_tcp_server: accepted peer");
-                            let mut mgr = iface_manager.lock().await;
-                            mgr.spawn(
-                                FastTcpClient::new_from_stream_with_ifac(peer.to_string(), stream, ifac.clone()),
-                                FastTcpClient::spawn,
-                            );
+                            let mgr_arc = iface_manager.clone();
+                            let ifac_clone = ifac.clone();
+                            tokio::spawn(async move {
+                                let mut mgr = mgr_arc.lock().await;
+                                mgr.spawn(
+                                    FastTcpClient::new_from_stream_with_ifac(peer.to_string(), stream, ifac_clone),
+                                    FastTcpClient::spawn,
+                                );
+                            });
                         }
                     }
                 }
