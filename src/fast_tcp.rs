@@ -73,8 +73,48 @@ impl FastTcpClient {
         let iface_address = context.channel.address;
         let mut initial_stream = { context.inner.lock().unwrap().stream.take() };
 
-        let (rx_channel, tx_channel) = context.channel.split();
-        let tx_channel = Arc::new(tokio::sync::Mutex::new(tx_channel));
+        let (rx_channel, mut tx_channel) = context.channel.split();
+
+        // Decouple Reticulum-rs's `InterfaceManager` from slow/stalled/offline TCP sockets.
+        // `drain_task` ALWAYS drains `tx_channel` immediately (never awaiting TCP I/O):
+        //  - When connected, forwards via non-blocking `try_send` into a 256-frame per-peer queue.
+        //  - If that queue saturates, trips `stall_notify` so the stalled peer is dropped immediately
+        //    without ever back-pressuring `InterfaceManager` or freezing other healthy peers.
+        //  - When disconnected/reconnecting, discards stale frames immediately.
+        type WireTarget = (tokio::sync::mpsc::Sender<Packet>, Arc<tokio::sync::Notify>);
+        let active_wire_tx: Arc<std::sync::Mutex<Option<WireTarget>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let drain_stop = context.cancel.child_token();
+        let drain_task = {
+            let drain_stop = drain_stop.clone();
+            let active_wire_tx = Arc::clone(&active_wire_tx);
+            let peer_label = addr.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = drain_stop.cancelled() => break,
+                        res = tx_channel.recv() => {
+                            let Some(message) = res else { break; };
+                            let maybe_target = { active_wire_tx.lock().unwrap().clone() };
+                            if let Some((wtx, stall_notify)) = maybe_target {
+                                match wtx.try_send(message.packet) {
+                                    Ok(()) => {}
+                                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                        warn!(addr = %peer_label, "fast_tcp: TX queue saturated (256 frames) — dropping stalled peer");
+                                        *active_wire_tx.lock().unwrap() = None;
+                                        stall_notify.notify_one();
+                                    }
+                                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                        *active_wire_tx.lock().unwrap() = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
 
         let mut keep_reconnecting = true;
         'outer: loop {
@@ -104,23 +144,13 @@ impl FastTcpClient {
             };
 
             let stream = match stream_res {
-                Ok(s) => {
-                    // Drain any stale frames queued while disconnected so fresh handshakes go out immediately
-                    let mut tx = tx_channel.lock().await;
-                    while tx.try_recv().is_ok() {}
-                    s
-                }
+                Ok(s) => s,
                 Err(_) => {
                     info!(addr = %addr, "fast_tcp: couldn't connect, retrying in 2s");
-                    let retry_at = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                    loop {
-                        let mut tx = tx_channel.lock().await;
-                        tokio::select! {
-                            biased;
-                            _ = context.cancel.cancelled() => break 'outer,
-                            Some(_) = tx.recv() => {}
-                            _ = tokio::time::sleep_until(retry_at) => break,
-                        }
+                    tokio::select! {
+                        biased;
+                        _ = context.cancel.cancelled() => break 'outer,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                     }
                     continue;
                 }
@@ -137,7 +167,11 @@ impl FastTcpClient {
             let stop = cancel.child_token();
             let (mut read_stream, mut write_stream) = stream.into_split();
 
-            let rx_task = {
+            let (wire_tx, mut wire_rx) = tokio::sync::mpsc::channel::<Packet>(256);
+            let stall_notify = Arc::new(tokio::sync::Notify::new());
+            *active_wire_tx.lock().unwrap() = Some((wire_tx, Arc::clone(&stall_notify)));
+
+            let mut rx_task = {
                 let stop = stop.clone();
                 let rx_channel = rx_channel.clone();
                 let ifac_rx = ifac.clone();
@@ -149,15 +183,16 @@ impl FastTcpClient {
                     let mut escape = false;
                     let mut ifac_bad_frames: u32 = 0;
 
-                    loop {
+                    'rx_loop: loop {
                         tokio::select! {
-                            _ = stop.cancelled() => break,
+                            biased;
+                            _ = stop.cancelled() => break 'rx_loop,
                             res = read_stream.read(&mut tcp_buf) => {
                                 match res {
                                     Ok(0) => {
-                                        warn!("fast_tcp: connection closed");
+                                        warn!(addr = %peer_label, "fast_tcp: connection closed");
                                         stop.cancel();
-                                        break;
+                                        break 'rx_loop;
                                     }
                                     Ok(n) => {
                                         for &b in &tcp_buf[..n] {
@@ -180,7 +215,11 @@ impl FastTcpClient {
                                                     };
                                                     if let Some(plain_buf) = decoded_opt {
                                                         if let Ok(packet) = Packet::deserialize(&mut InputBuffer::new(&plain_buf)) {
-                                                            let _ = rx_channel.send(RxMessage { address: iface_address, packet }).await;
+                                                            tokio::select! {
+                                                                biased;
+                                                                _ = stop.cancelled() => break 'rx_loop,
+                                                                _ = rx_channel.send(RxMessage { address: iface_address, packet }) => {}
+                                                            }
                                                         }
                                                     }
                                                     frame_buf.clear();
@@ -205,9 +244,9 @@ impl FastTcpClient {
                                         }
                                     }
                                     Err(e) => {
-                                        warn!("fast_tcp: read error: {e}");
+                                        warn!(addr = %peer_label, "fast_tcp: read error: {e}");
                                         stop.cancel();
-                                        break;
+                                        break 'rx_loop;
                                     }
                                 }
                             }
@@ -216,25 +255,31 @@ impl FastTcpClient {
                 })
             };
 
-            let tx_task = {
+            let mut tx_task = {
                 let stop = stop.clone();
-                let tx_channel = tx_channel.clone();
                 let ifac_tx = ifac.clone();
+                let peer_label = addr.clone();
+                let stall_notify = Arc::clone(&stall_notify);
                 tokio::spawn(async move {
                     const BUF_SZ: usize = core::mem::size_of::<Packet>() * 2 + 64;
                     let mut tx_buf = [0u8; BUF_SZ];
                     let mut hdlc_buf = [0u8; BUF_SZ * 2];
 
                     loop {
-                        if stop.is_cancelled() {
-                            break;
-                        }
-                        let mut tx = tx_channel.lock().await;
                         tokio::select! {
+                            biased;
                             _ = stop.cancelled() => break,
-                            Some(message) = tx.recv() => {
+                            _ = stall_notify.notified() => {
+                                stop.cancel();
+                                break;
+                            }
+                            maybe_packet = wire_rx.recv() => {
+                                let Some(packet) = maybe_packet else {
+                                    stop.cancel();
+                                    break;
+                                };
                                 let mut out = OutputBuffer::new(&mut tx_buf);
-                                if message.packet.serialize(&mut out).is_ok() {
+                                if packet.serialize(&mut out).is_ok() {
                                     let wire_slice_owned;
                                     let frame_payload: &[u8] = match &ifac_tx {
                                         Some(key) => {
@@ -246,14 +291,14 @@ impl FastTcpClient {
                                     let mut hdlc_out = OutputBuffer::new(&mut hdlc_buf);
                                     if Hdlc::encode(frame_payload, &mut hdlc_out).is_ok() {
                                         let write_res = tokio::time::timeout(
-                                            std::time::Duration::from_secs(5),
+                                            std::time::Duration::from_secs(3),
                                             write_stream.write_all(hdlc_out.as_slice()),
                                         )
                                         .await;
                                         match write_res {
                                             Ok(Ok(())) => {}
                                             _ => {
-                                                warn!("fast_tcp: write timeout or error — dropping stalled peer");
+                                                warn!(addr = %peer_label, "fast_tcp: write timeout or error — dropping stalled peer");
                                                 stop.cancel();
                                                 break;
                                             }
@@ -266,10 +311,30 @@ impl FastTcpClient {
                 })
             };
 
-            let _ = tokio::join!(tx_task, rx_task);
+            // As soon as EITHER half exits (timeout, EOF, or saturation), detach the wire queue,
+            // cancel the peer token, and ensure the other half cannot hang closing the socket.
+            tokio::select! {
+                _ = &mut tx_task => {
+                    *active_wire_tx.lock().unwrap() = None;
+                    stop.cancel();
+                    if tokio::time::timeout(std::time::Duration::from_millis(200), &mut rx_task).await.is_err() {
+                        rx_task.abort();
+                    }
+                }
+                _ = &mut rx_task => {
+                    *active_wire_tx.lock().unwrap() = None;
+                    stop.cancel();
+                    if tokio::time::timeout(std::time::Duration::from_millis(200), &mut tx_task).await.is_err() {
+                        tx_task.abort();
+                    }
+                }
+            }
             info!(addr = %addr, "fast_tcp: disconnected");
         }
 
+        *active_wire_tx.lock().unwrap() = None;
+        drain_stop.cancel();
+        let _ = drain_task.await;
         iface_stop.cancel();
     }
 }
