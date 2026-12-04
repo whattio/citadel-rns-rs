@@ -25,6 +25,13 @@ sha2 = "0.10"
 hmac = "0.12"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+argon2 = "0.5"
+aes-gcm = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[[bin]]
+name = "ironpass-usb"
+path = "src/bin/ironpass_usb.rs"
 
 [[bin]]
 name = "citadel-vault-daemon"
